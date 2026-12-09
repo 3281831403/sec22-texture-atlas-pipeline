@@ -1,30 +1,30 @@
 """Bounded store for assembled request results.
 
-The key of an entry is the page and the limit: the two things that decide how
-long a result list may be.  When the store is full one resident is dropped so a
-burst of distinct requests cannot grow it without bound; picking the victim at
-random keeps admission unbiased when the popularity of requests shifts.
+The key is the full request identity (page, score floor and limit): all three
+decide the answer, so a cached value is the exact hit list for that spec.
+The resident count is hard bounded by ``capacity``; when a new key arrives at
+capacity the oldest resident (FIFO insertion order) is dropped.  A capacity of
+zero disables storage entirely, which also keeps the reported store size at
+zero.  Eviction is deterministic so repeated runs stay byte and text stable.
 
-Values are handed back exactly as they were stored.
+Values are handed back as copies so callers can never mutate a resident list.
 """
 
 from __future__ import annotations
-
-import random
 
 
 class Cache:
     """A small key/value store with a bounded resident count."""
 
     def __init__(self, capacity=8):
-        self.capacity = int(capacity)
+        self.capacity = max(0, int(capacity))
         self._data = {}
         self.hits = 0
         self.misses = 0
 
     @staticmethod
     def key_of(spec):
-        return (spec.get("page"), spec.get("limit"))
+        return (spec["page"], spec["min_score"], spec["limit"])
 
     def get(self, spec):
         key = self.key_of(spec)
@@ -35,14 +35,19 @@ class Cache:
         return None
 
     def put(self, spec, value):
+        if self.capacity <= 0:
+            return
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data, key=repr)
-            self._data.pop(random.choice(victims))
+        if key in self._data:
+            self._data[key] = value
+            return
+        while len(self._data) >= self.capacity:
+            oldest = next(iter(self._data))
+            del self._data[oldest]
         self._data[key] = value
 
     def stats(self):
         return {"hits": self.hits, "misses": self.misses, "size": len(self._data)}
 
     def keys(self):
-        return sorted(self._data, key=repr)
+        return sorted(self._data.keys())

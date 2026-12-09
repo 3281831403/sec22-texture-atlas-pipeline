@@ -1,13 +1,19 @@
 """Request validation and result assembly.
 
-Validation is kept shallow on purpose: the caller is the entry point, the level
-table already types the target, and a deep check would duplicate the work.
+Validation is the single gate for :func:`atlaspipe.pipeline.plan`: a request
+must be a mapping with exactly the three documented keys, a known page, a
+non-boolean integer score floor in ``[0, 1000]`` and a non-boolean integer
+limit in ``[1, LIMIT_MAX]``.  Invalid requests are rejected before any cache,
+meter or statistics state is touched.
 
-Assembly walks the record table, orders the result best first and trims it to
-the limit before the score floor is applied, so a floor never has to look at
-more entries than the caller asked for.
+Assembly walks the page's best-first posting list (already ordered by score
+descending and name ascending).  It stops as soon as the limit is filled or the
+next candidate falls below the floor, so a request touches at most
+``limit + 1`` posting entries.  One meter unit is charged per posting entry
+examined; cached requests touch nothing and charge nothing.
 
-One unit is charged per record examined.
+The returned hit dicts match the reference contract exactly:
+``{"id": sprite name, "page": page name, "score": int, "entries": int}``.
 """
 
 from __future__ import annotations
@@ -18,17 +24,28 @@ from . import index as index_mod
 SCORE_MAX = 1000
 LIMIT_MAX = 50
 
-_FIELDS = ("page", "min_score", "limit")
+_REQUIRED_KEYS = frozenset(("page", "min_score", "limit"))
 
 
 def validate(spec):
     """Return ``(ok, reason)`` for a request."""
     if not isinstance(spec, dict):
         return False, "bad_spec"
-    if "page" not in spec or "min_score" not in spec or "limit" not in spec:
+    if frozenset(spec.keys()) != _REQUIRED_KEYS:
         return False, "bad_keys"
-    if spec["page"] not in index_mod.LEVEL_BY_NAME:
+    page = spec["page"]
+    if not isinstance(page, str) or page not in index_mod.LEVEL_BY_NAME:
         return False, "bad_page"
+    floor = spec["min_score"]
+    if isinstance(floor, bool) or not isinstance(floor, int):
+        return False, "bad_min_score"
+    if not 0 <= floor <= SCORE_MAX:
+        return False, "bad_min_score"
+    limit = spec["limit"]
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return False, "bad_limit"
+    if not 1 <= limit <= LIMIT_MAX:
+        return False, "bad_limit"
     return True, ""
 
 
@@ -36,26 +53,35 @@ def _hit(record, name, score):
     return {
         "id": record["sprite"],
         "page": name,
-        "score": round(float(score), 3),
+        "score": score,
         "entries": record["entries"],
     }
 
 
 def run(index, cache, spec, meter=None):
-    """Assemble the hits for a request."""
+    """Assemble the hits for one already-validated request."""
     meter = meter if meter is not None else Meter()
     name = spec["page"]
     limit = spec["limit"]
     floor = spec["min_score"]
     level = index_mod.LEVEL_BY_NAME[name]
 
-    hits = cache.get(spec)
-    if hits is None:
-        hits = []
-        for record in index["records"]:
-            meter.charge(1)
-            hits.append(_hit(record, name, index_mod.score_of(record, level)))
-        cache.put(spec, hits)
-    hits.sort(key=lambda hit: -hit["score"])
-    del hits[limit:]
-    return [hit for hit in hits if hit["score"] >= floor]
+    cached = cache.get(spec)
+    if cached is not None:
+        return list(cached)
+
+    hits = []
+    records = index["records"]
+    for record_index in index["postings"][name]:
+        meter.charge(1)
+        record = records[record_index]
+        score = index_mod.score_of(record, level)
+        if score < floor:
+            # Posting is best-first ordered, so every later entry is no better.
+            break
+        hits.append(_hit(record, name, score))
+        if len(hits) >= limit:
+            break
+
+    cache.put(spec, hits)
+    return hits
